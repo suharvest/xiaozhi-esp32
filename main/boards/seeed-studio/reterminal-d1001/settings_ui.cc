@@ -7,15 +7,17 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
-#include <esp_wifi.h>
+#include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <material_symbols.h>
+#include <nvs.h>
+#include <ota_url.h>
 #include <ssid_manager.h>
-#include <wifi_manager.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <string_view>
 
 #define TAG "SettingsUI"
 
@@ -147,6 +149,8 @@ const lv_buttonmatrix_ctrl_t kKeyboardSpecialCtrl[] = {
 struct ScanTaskArgs {
     SettingsUi* ui;
     uint32_t generation;
+    SettingsUi::ScanCallback scan_cb;
+    std::shared_ptr<SettingsUi::ScanLifetime> lifetime;
 };
 
 const char* SignalIcon(int8_t rssi) {
@@ -172,13 +176,150 @@ const char* VolumeGlyph(int value) {
     return MATERIAL_SYMBOLS_VOLUME_UP;
 }
 
+std::string TrimAsciiWhitespace(std::string_view text) {
+    const char* whitespace = " \t\r\n";
+    auto start = text.find_first_not_of(whitespace);
+    if (start == std::string_view::npos) {
+        return "";
+    }
+    auto end = text.find_last_not_of(whitespace);
+    return std::string(text.substr(start, end - start + 1));
+}
+
+bool ReadNvsString(nvs_handle_t handle, const char* key, std::string& out) {
+    size_t required_size = 0;
+    esp_err_t err = nvs_get_str(handle, key, nullptr, &required_size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        out.clear();
+        return true;
+    }
+    if (err != ESP_OK || required_size == 0) {
+        return false;
+    }
+    std::vector<char> buf(required_size);
+    err = nvs_get_str(handle, key, buf.data(), &required_size);
+    if (err != ESP_OK) {
+        return false;
+    }
+    out.assign(buf.data());
+    while (!out.empty() && out.back() == '\0') {
+        out.pop_back();
+    }
+    return true;
+}
+
+bool EraseProtocolCaches() {
+    bool ok = true;
+    for (const char* ns : {"websocket", "mqtt"}) {
+        nvs_handle_t handle = 0;
+        esp_err_t err = nvs_open(ns, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            esp_err_t erase_err = nvs_erase_all(handle);
+            if (erase_err == ESP_OK) {
+                esp_err_t commit_err = nvs_commit(handle);
+                if (commit_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to commit NVS namespace %s: %s", ns,
+                             esp_err_to_name(commit_err));
+                    ok = false;
+                }
+            } else {
+                ESP_LOGW(TAG, "Failed to erase NVS namespace %s: %s", ns,
+                         esp_err_to_name(erase_err));
+                ok = false;
+            }
+            nvs_close(handle);
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(TAG, "Failed to open NVS namespace %s: %s", ns, esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool SaveOtaUrlForReboot(const std::string& new_url, std::string& out_error) {
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+        out_error = "正在升级固件，请稍后再试";
+        return false;
+    }
+
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open NVS wifi: %s", esp_err_to_name(err));
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    std::string old_url;
+    if (!ReadNvsString(handle, "ota_url", old_url)) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    uint8_t dirty = 0;
+    err = nvs_get_u8(handle, "ota_dirty", &dirty);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    const bool need_invalidate = (new_url != old_url) || (dirty != 0);
+    if (need_invalidate) {
+        err = nvs_set_u8(handle, "ota_dirty", 1);
+        if (err != ESP_OK) {
+            nvs_close(handle);
+            out_error = "保存服务地址失败，请重试";
+            return false;
+        }
+    }
+
+    err = nvs_set_str(handle, "ota_url", new_url.c_str());
+    if (err != ESP_OK) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    err = nvs_commit(handle);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    if (need_invalidate) {
+        if (!EraseProtocolCaches()) {
+            out_error = "清理旧服务缓存失败，请重试";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 SettingsUi::SettingsUi(LcdDisplay* display, ConnectCallback connect_cb, CloseCallback close_cb)
     : display_(display), connect_cb_(std::move(connect_cb)), close_cb_(std::move(close_cb)) {}
 
 SettingsUi::~SettingsUi() {
+    is_open_.store(false);
+    closing_.store(true);
+    operation_active_ = false;
+    connect_generation_++;
+    scan_generation_++;
+    scan_in_progress_.store(false);
+    if (scan_lifetime_ != nullptr) {
+        std::lock_guard<std::mutex> lock(scan_lifetime_->mu);
+        scan_lifetime_->alive = false;
+    }
     lv_async_call_cancel(AsyncThunk, this);
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     if (root_ != nullptr) {
         lv_anim_delete(root_, nullptr);
         lv_obj_delete(root_);
@@ -199,9 +340,16 @@ void SettingsUi::EventThunk(lv_event_t* event) {
     SettingsUi* ui = ctx->ui;
     // Page transitions delete the object that is currently dispatching this
     // event, so run them from the async queue instead of inside the callback.
-    ui->pending_actions_.push_back({ctx->action, ctx->index});
-    if (!ui->async_scheduled_) {
-        ui->async_scheduled_ = true;
+    bool schedule_async = false;
+    {
+        std::lock_guard<std::mutex> lock(ui->async_mutex_);
+        ui->pending_actions_.push_back({ctx->action, ctx->index});
+        if (!ui->async_scheduled_) {
+            ui->async_scheduled_ = true;
+            schedule_async = true;
+        }
+    }
+    if (schedule_async) {
         lv_async_call(AsyncThunk, ui);
     }
 }
@@ -211,12 +359,48 @@ void SettingsUi::AsyncThunk(void* arg) {
 }
 
 void SettingsUi::DrainPendingActions() {
-    async_scheduled_ = false;
     std::vector<std::pair<Action, int>> actions;
-    actions.swap(pending_actions_);
+    PendingScanResult scan_res;
+    PendingConnectResult conn_res;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        actions.swap(pending_actions_);
+        scan_res = std::move(pending_scan_result_);
+        conn_res = std::move(pending_connect_result_);
+        async_scheduled_ = false;
+    }
+
+    if (!is_open_.load() || closing_.load()) {
+        scan_in_progress_.store(false);
+        return;
+    }
+
     for (const auto& action : actions) {
-        HandleAction(action.first, action.second);
-        if (root_ == nullptr) {
+        if (action.first == Action::WifiScanComplete) {
+            scan_in_progress_.store(false);
+            if (scan_res.generation == scan_generation_.load() &&
+                wifi_state_ == WifiSettingsState::Scanning) {
+                scan_results_ = std::move(scan_res.results);
+                scan_error_ = scan_res.error;
+                ShowWifiList();
+            }
+        } else if (action.first == Action::WifiConnectComplete) {
+            if (conn_res.generation == connect_generation_.load()) {
+                operation_active_ = false;
+                if (wifi_state_ == WifiSettingsState::Connecting) {
+                    ESP_LOGI(TAG, "%s: %s", conn_res.success ? "Success" : "Failed",
+                             conn_res.message.c_str());
+                    if (conn_res.success && conn_res.reboot_required) {
+                        ShowRebooting("连接成功", conn_res.message.c_str());
+                    } else {
+                        ShowResult(conn_res.success, conn_res.message.c_str());
+                    }
+                }
+            }
+        } else {
+            HandleAction(action.first, action.second);
+        }
+        if (root_ == nullptr || !is_open_.load() || closing_.load()) {
             break;
         }
     }
@@ -407,6 +591,11 @@ void SettingsUi::RetireCurrentPage() {
     header_ = nullptr;
     body_ = nullptr;
     textarea_ = nullptr;
+    ota_status_label_ = nullptr;
+    static_status_label_ = nullptr;
+    for (auto*& ta : static_ta_) {
+        ta = nullptr;
+    }
     keyboard_ = nullptr;
     volume_slider_ = nullptr;
     volume_value_ = nullptr;
@@ -462,7 +651,7 @@ void SettingsUi::RetiredDoneThunk(lv_anim_t* anim) {
     }
 }
 
-lv_obj_t* SettingsUi::BuildPage(const char* title, Action back_action, bool with_refresh) {
+lv_obj_t* SettingsUi::BuildPage(const char* title, Action back_action, bool with_refresh, bool with_back) {
     RetireCurrentPage();
 
     header_ = lv_obj_create(root_);
@@ -475,7 +664,9 @@ lv_obj_t* SettingsUi::BuildPage(const char* title, Action back_action, bool with
     lv_obj_set_flex_align(header_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollbar_mode(header_, LV_SCROLLBAR_MODE_OFF);
 
-    MakeIconButton(header_, MATERIAL_SYMBOLS_ARROW_BACK, back_action);
+    if (with_back) {
+        MakeIconButton(header_, MATERIAL_SYMBOLS_ARROW_BACK, back_action);
+    }
 
     lv_obj_t* title_label = lv_label_create(header_);
     lv_label_set_text(title_label, title);
@@ -754,10 +945,20 @@ lv_obj_t* SettingsUi::MakeTextArea(lv_obj_t* parent, const char* placeholder, in
 // ---------------------------------------------------------------------------
 
 void SettingsUi::Open(SettingsPage page) {
-    if (root_ != nullptr) {
+    if (rebooting_.load() || is_open_.load() || root_ != nullptr) {
         return;
     }
-    closing_ = false;
+    is_open_.store(true);
+    closing_.store(false);
+    operation_active_ = false;
+    scan_in_progress_.store(false);
+    connect_generation_++;
+    scan_generation_++;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     pending_face_mode_ = -1;
     ESP_LOGI(TAG, "Opening settings overlay on page %d", static_cast<int>(page));
 
@@ -837,15 +1038,21 @@ void SettingsUi::AnimateOpen() {
 }
 
 void SettingsUi::Close() {
-    if (root_ == nullptr || closing_) {
+    if (rebooting_.load() || !is_open_.load() || closing_.load() || root_ == nullptr) {
         return;
     }
     ESP_LOGI(TAG, "Closing settings overlay");
     lv_async_call_cancel(AsyncThunk, this);
-    async_scheduled_ = false;
+    operation_active_ = false;
+    connect_generation_++;
     scan_generation_++;
-    pending_actions_.clear();
-    closing_ = true;
+    scan_in_progress_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
+    closing_.store(true);
     AnimateClose();
 }
 
@@ -877,7 +1084,7 @@ void SettingsUi::AnimateClose() {
 
 void SettingsUi::OnSwipeUpGesture(lv_event_t* event) {
     auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(event));
-    if (self == nullptr || self->closing_) {
+    if (self == nullptr || self->closing_.load() || self->operation_active_ || self->rebooting_.load()) {
         return;
     }
     lv_event_code_t code = lv_event_get_code(event);
@@ -920,6 +1127,10 @@ void SettingsUi::OnSwipeUpGesture(lv_event_t* event) {
 
 void SettingsUi::FinishClose() {
     if (root_ == nullptr) {
+        is_open_.store(false);
+        closing_.store(false);
+        operation_active_ = false;
+        scan_in_progress_.store(false);
         return;
     }
     lv_anim_delete(root_, nullptr);
@@ -928,6 +1139,13 @@ void SettingsUi::FinishClose() {
     header_ = nullptr;
     body_ = nullptr;
     textarea_ = nullptr;
+    ota_status_label_ = nullptr;
+    ota_status_text_.clear();
+    static_status_label_ = nullptr;
+    static_status_text_.clear();
+    for (auto*& ta : static_ta_) {
+        ta = nullptr;
+    }
     keyboard_ = nullptr;
     volume_slider_ = nullptr;
     volume_value_ = nullptr;
@@ -935,7 +1153,17 @@ void SettingsUi::FinishClose() {
     icon_labels_.clear();
     event_ctx_.clear();
     retired_pages_.clear();
-    closing_ = false;
+    is_open_.store(false);
+    closing_.store(false);
+    operation_active_ = false;
+    scan_in_progress_.store(false);
+    connect_generation_++;
+    scan_generation_++;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     if (close_cb_) {
         close_cb_();
     }
@@ -998,142 +1226,107 @@ void SettingsUi::ShowWifiList() {
 
     lv_obj_t* row = lv_obj_create(body);
     lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_style_pad_column(row, 10, 0);
     lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t* manual = MakeTextButton(row, MATERIAL_SYMBOLS_EDIT_SQUARE, "手动输入",
                                       Action::WifiManualSsid, 0, false);
-    lv_obj_set_width(manual, LV_PCT(31));
     lv_obj_t* saved =
         MakeTextButton(row, MATERIAL_SYMBOLS_KEY, "已保存", Action::WifiSavedList, 0, false);
-    lv_obj_set_width(saved, LV_PCT(31));
     lv_obj_t* static_ip = MakeTextButton(row, MATERIAL_SYMBOLS_EDIT_SQUARE, "静态 IP",
                                          Action::WifiStaticIp, 0, false);
-    lv_obj_set_width(static_ip, LV_PCT(31));
+    lv_obj_t* ota_url =
+        MakeTextButton(row, MATERIAL_SYMBOLS_LINK, "OTA 地址", Action::WifiOtaUrl, 0, false);
+
+    lv_obj_t* buttons[] = {manual, saved, static_ip, ota_url};
+    for (auto* btn : buttons) {
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_style_pad_column(btn, 8, 0);
+    }
 }
 
 void SettingsUi::StartWifiScan() {
+    if (!scan_cb_) {
+        ESP_LOGE(TAG, "Scan callback not set");
+        scan_error_ = "扫描服务未配置";
+        ShowWifiList();
+        return;
+    }
     scan_generation_++;
-    auto* args = new ScanTaskArgs{this, scan_generation_};
-    ESP_LOGI(TAG, "Scanning (generation %u)", (unsigned)args->generation);
+    uint32_t gen = scan_generation_.load();
+    scan_in_progress_.store(true);
+
+    auto* args = new ScanTaskArgs{this, gen, scan_cb_, scan_lifetime_};
+    ESP_LOGI(TAG, "Scanning (generation %u)", (unsigned)gen);
 
     BaseType_t ok = xTaskCreate(
         [](void* arg) {
             std::unique_ptr<ScanTaskArgs> args(static_cast<ScanTaskArgs*>(arg));
-            std::vector<WifiScanItem> results;
+            auto lifetime = args->lifetime;
+            uint32_t generation = args->generation;
+            SettingsUi* ui = args->ui;
 
-            // Stop WifiStation and ConfigAp so that no background auto-connect or auto-scan runs,
-            // and no event handlers steal the scan results upon WIFI_EVENT_SCAN_DONE.
-            auto& wifi_manager = WifiManager::GetInstance();
-            if (wifi_manager.IsConfigMode()) {
-                wifi_manager.StopConfigAp();
+            bool alive = false;
+            if (lifetime != nullptr) {
+                std::lock_guard<std::mutex> lock(lifetime->mu);
+                alive = lifetime->alive;
             }
-            wifi_manager.StopStation();
-
-            // Ensure default STA netif exists and driver is started in STA mode
-            esp_netif_t* sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-            if (sta_netif == nullptr) {
-                sta_netif = esp_netif_create_default_wifi_sta();
-            }
-            esp_wifi_set_mode(WIFI_MODE_STA);
-            esp_err_t err = esp_wifi_start();
-            if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
-                ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+            if (!alive) {
+                vTaskDelete(nullptr);
+                return;
             }
 
-            wifi_scan_config_t scan_config = {};
-            scan_config.show_hidden = false;
-            scan_config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-            scan_config.scan_time.active.min = 100;
-            scan_config.scan_time.active.max = 300;
-
-            err = ESP_FAIL;
-            for (int retry = 0; retry < 5; retry++) {
-                err = esp_wifi_scan_start(&scan_config, true);
-                if (err == ESP_ERR_WIFI_NOT_STARTED) {
-                    vTaskDelay(pdMS_TO_TICKS(200));
-                    continue;
-                }
-                if (err == ESP_ERR_WIFI_STATE) {
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    continue;
-                }
-                break;
-            }
-            if (err == ESP_OK) {
-                uint16_t ap_count = 0;
-                err = esp_wifi_scan_get_ap_num(&ap_count);
-                if (err == ESP_OK && ap_count > 0) {
-                    uint16_t wanted = std::min<uint16_t>(ap_count, kMaxScanResults);
-                    auto* records = new wifi_ap_record_t[wanted];
-                    err = esp_wifi_scan_get_ap_records(&wanted, records);
-                    if (err == ESP_OK) {
-                        // Deduplicate by SSID, keep highest RSSI
-                        std::vector<WifiScanItem> parsed;
-                        for (uint16_t i = 0; i < wanted; i++) {
-                            std::string ssid = reinterpret_cast<char*>(records[i].ssid);
-                            if (ssid.empty()) {
-                                continue;
-                            }
-                            WifiScanItem item;
-                            item.ssid = ssid;
-                            item.rssi = records[i].rssi;
-                            item.encrypted = (records[i].authmode != WIFI_AUTH_OPEN);
-                            item.channel = records[i].primary;
-
-                            bool found = false;
-                            for (auto& existing : parsed) {
-                                if (existing.ssid == ssid) {
-                                    if (item.rssi > existing.rssi) {
-                                        existing.rssi = item.rssi;
-                                        existing.channel = item.channel;
-                                    }
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                parsed.push_back(item);
-                            }
-                        }
-                        std::sort(parsed.begin(), parsed.end(),
-                                  [](const WifiScanItem& a, const WifiScanItem& b) {
-                                      return a.rssi > b.rssi;
-                                  });
-                        results = std::move(parsed);
-                    }
-                    delete[] records;
-                }
-            }
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Scan failed: %s", esp_err_to_name(err));
+            std::vector<WifiNetworkInfo> networks;
+            std::string error;
+            bool success = false;
+            if (args->scan_cb) {
+                success = args->scan_cb(generation, networks, error);
             } else {
-                ESP_LOGI(TAG, "Found %d networks", (int)results.size());
+                error = "Scan callback unset";
             }
-            args->ui->OnScanComplete(std::move(results), err, args->generation);
+
+            if (lifetime != nullptr) {
+                std::lock_guard<std::mutex> lock(lifetime->mu);
+                if (lifetime->alive && ui != nullptr) {
+                    ui->OnScanComplete(std::move(networks), success, error, generation);
+                }
+            }
             vTaskDelete(nullptr);
         },
-        "d1001_scan", 4096, args, 3, nullptr);
+        "d1001_scan", 8192, args, 3, nullptr);
 
     if (ok != pdPASS) {
         delete args;
+        scan_in_progress_.store(false);
         ESP_LOGE(TAG, "Failed to create the scan task");
-        OnScanComplete({}, ESP_FAIL, scan_generation_);
+        scan_error_ = "无法创建扫描任务";
+        ShowWifiList();
     }
+}
+
+void SettingsUi::OnScanComplete(std::vector<WifiScanItem> results, bool success,
+                                const std::string& error, uint32_t generation) {
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_scan_result_ = PendingScanResult{
+            .generation = generation,
+            .success = success,
+            .results = std::move(results),
+            .error = error
+        };
+        pending_actions_.push_back({Action::WifiScanComplete, 0});
+    }
+    lv_async_call(AsyncThunk, this);
 }
 
 void SettingsUi::OnScanComplete(std::vector<WifiScanItem> results, esp_err_t error,
                                 uint32_t generation) {
-    DisplayLockGuard lock(display_);
-    if (root_ == nullptr || closing_ || generation != scan_generation_ ||
-        wifi_state_ != WifiSettingsState::Scanning) {
-        return;
-    }
-    scan_results_ = std::move(results);
-    scan_error_ = (error != ESP_OK) ? esp_err_to_name(error) : "";
-    ShowWifiList();
+    bool success = (error == ESP_OK);
+    std::string err_str = (error != ESP_OK) ? esp_err_to_name(error) : "";
+    OnScanComplete(std::move(results), success, err_str, generation);
 }
 
 void SettingsUi::ShowManualSsid() {
@@ -1282,14 +1475,38 @@ void SettingsUi::ShowResult(bool success, const char* message) {
     MakeTextButton(body, MATERIAL_SYMBOLS_CLOSE, "关闭设置", Action::Close, 0, false);
 }
 
-void SettingsUi::OnConnectResult(bool success, const std::string& message) {
-    DisplayLockGuard lock(display_);
-    operation_active_ = false;
-    if (root_ == nullptr || closing_ || wifi_state_ != WifiSettingsState::Connecting) {
-        return;
+void SettingsUi::OnConnectResult(bool success, const std::string& message, uint32_t generation,
+                                bool reboot_required) {
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_connect_result_ = PendingConnectResult{
+            .generation = generation,
+            .success = success,
+            .message = message,
+            .reboot_required = reboot_required
+        };
+        pending_actions_.push_back({Action::WifiConnectComplete, 0});
     }
-    ESP_LOGI(TAG, "%s: %s", success ? "Success" : "Failed", message.c_str());
-    ShowResult(success, message.c_str());
+    {
+        DisplayLockGuard disp_lock(display_);
+        lv_async_call(AsyncThunk, this);
+    }
+}
+
+void SettingsUi::OnConnectResult(bool success, const std::string& ssid, const std::string& ip,
+                                const std::string& error, uint32_t generation,
+                                bool reboot_required) {
+    std::string message;
+    if (success) {
+        if (reboot_required) {
+            message = "已连接到 " + ssid + "，正在重启 ...";
+        } else {
+            message = "已连接到 " + ssid + "\nIP: " + ip;
+        }
+    } else {
+        message = error.empty() ? ("无法连接到 " + ssid + "，请检查密码后重试") : error;
+    }
+    OnConnectResult(success, message, generation, reboot_required);
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,7 +1541,8 @@ bool SettingsUi::SaveRotation(int degrees) {
 }
 
 void SettingsUi::ShowStaticIpPage() {
-    lv_obj_t* body = BuildPage("静态 IP", Action::WifiRescan, false);
+    wifi_state_ = WifiSettingsState::Idle;
+    lv_obj_t* body = BuildPage("静态 IP", Action::WifiResultBack, false);
     lv_obj_t* form = MakeScrollArea(body);
 
     Settings settings("wifi", false);
@@ -1334,10 +1552,14 @@ void SettingsUi::ShowStaticIpPage() {
                             "DNS (可空, 默认网关)"};
 
     MakeSectionLabel(form, "网络参数");
-    lv_obj_t* state = lv_label_create(form);
-    lv_label_set_text(state, enabled ? "当前: 静态 IP" : "当前: DHCP 自动获取");
-    lv_obj_set_style_text_opa(state, LV_OPA_60, 0);
-    lv_obj_set_style_pad_left(state, 4, 0);
+    static_status_text_ = enabled ? "当前: 静态 IP" : "当前: DHCP 自动获取";
+    static_status_label_ = lv_label_create(form);
+    lv_label_set_text(static_status_label_, static_status_text_.c_str());
+    lv_obj_set_width(static_status_label_, LV_PCT(100));
+    lv_label_set_long_mode(static_status_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(static_status_label_, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_60, 0);
+    lv_obj_set_style_pad_left(static_status_label_, 4, 0);
 
     for (int i = 0; i < 4; i++) {
         lv_obj_t* ta = MakeTextArea(form, hints[i], 15);
@@ -1357,11 +1579,23 @@ void SettingsUi::ShowStaticIpPage() {
                 }
             },
             LV_EVENT_CLICKED, this);
+        lv_obj_add_event_cb(
+            ta,
+            [](lv_event_t* event) {
+                auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(event));
+                if (self != nullptr && self->static_status_label_ != nullptr) {
+                    lv_label_set_text(self->static_status_label_, self->static_status_text_.c_str());
+                    lv_obj_set_style_text_color(self->static_status_label_, self->ThemeTextColor(), 0);
+                    lv_obj_set_style_text_opa(self->static_status_label_, LV_OPA_60, 0);
+                }
+            },
+            LV_EVENT_VALUE_CHANGED, this);
         static_ta_[i] = ta;
     }
 
     lv_obj_t* row = lv_obj_create(form);
     lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(row, 12, 0);
@@ -1374,6 +1608,59 @@ void SettingsUi::ShowStaticIpPage() {
     lv_obj_set_width(save, LV_PCT(58));
 
     keyboard_ = MakeKeyboard(body, static_ta_[0], Action::WifiStaticSave, false);
+}
+
+void SettingsUi::ShowOtaUrlPage() {
+    wifi_state_ = WifiSettingsState::Idle;
+    lv_obj_t* body = BuildPage("OTA 地址", Action::WifiResultBack, false);
+    lv_obj_t* form = MakeScrollArea(body);
+
+    std::string current_url = Settings("wifi", false).GetString("ota_url", "");
+    MakeSectionLabel(form, "服务地址");
+
+    ota_status_text_ = current_url.empty()
+        ? "当前: 官方默认服务（填入自建地址可接入本地服务）"
+        : "当前: 自定义服务地址";
+    ota_status_label_ = lv_label_create(form);
+    lv_label_set_text(ota_status_label_, ota_status_text_.c_str());
+    lv_obj_set_width(ota_status_label_, LV_PCT(100));
+    lv_label_set_long_mode(ota_status_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(ota_status_label_, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_60, 0);
+    lv_obj_set_style_pad_left(ota_status_label_, 4, 0);
+
+    textarea_ = MakeTextArea(form, "http://192.168.x.x:18002/xiaozhi/ota/",
+                             static_cast<int>(wifi_config::kMaxOtaUrlLength));
+    if (!current_url.empty()) {
+        lv_textarea_set_text(textarea_, current_url.c_str());
+    }
+    lv_obj_add_event_cb(
+        textarea_,
+        [](lv_event_t* e) {
+            auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(e));
+            if (self != nullptr && self->ota_status_label_ != nullptr) {
+                lv_label_set_text(self->ota_status_label_, self->ota_status_text_.c_str());
+                lv_obj_set_style_text_color(self->ota_status_label_, self->ThemeTextColor(), 0);
+                lv_obj_set_style_text_opa(self->ota_status_label_, LV_OPA_60, 0);
+            }
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+    lv_obj_t* row = lv_obj_create(form);
+    lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t* reset = MakeTextButton(row, MATERIAL_SYMBOLS_REFRESH, "恢复默认",
+                                     Action::WifiOtaReset, 0, false);
+    lv_obj_set_width(reset, LV_PCT(38));
+    lv_obj_t* save = MakeTextButton(row, MATERIAL_SYMBOLS_CHECK, "保存并重启",
+                                    Action::WifiOtaSave, 0, true);
+    lv_obj_set_width(save, LV_PCT(58));
+
+    keyboard_ = MakeKeyboard(body, textarea_, Action::WifiOtaSave, false);
 }
 
 void SettingsUi::ShowFacePage() {
@@ -1878,9 +2165,18 @@ void SettingsUi::CommitRotation() {
         return;
     }
     ESP_LOGI(TAG, "Saved rotation=%d, rebooting", pending_rotation_);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "已保存 %d°，正在重启 ...", pending_rotation_);
+    ShowRebooting("屏幕方向", msg);
+}
+
+void SettingsUi::ShowRebooting(const char* title, const char* message) {
+    if (rebooting_.exchange(true)) {
+        return;
+    }
     operation_active_ = true;
 
-    lv_obj_t* body = BuildPage("屏幕方向", Action::ShowDisplay, false);
+    lv_obj_t* body = BuildPage(title, Action::Close, false, false);
     lv_obj_t* box = lv_obj_create(body);
     lv_obj_remove_style_all(box);
     lv_obj_set_width(box, LV_PCT(100));
@@ -1895,15 +2191,23 @@ void SettingsUi::CommitRotation() {
     lv_obj_set_style_arc_color(spinner, AccentColor(), LV_PART_INDICATOR);
 
     lv_obj_t* label = lv_label_create(box);
-    lv_label_set_text_fmt(label, "已保存 %d°，正在重启 ...", pending_rotation_);
+    lv_label_set_text(label, message);
+    lv_obj_set_width(label, LV_PCT(90));
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
 
-    xTaskCreate(
+    BaseType_t ok = xTaskCreate(
         [](void*) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            Application::GetInstance().Reboot();
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            Application::GetInstance().Schedule([]() { Application::GetInstance().Reboot(); });
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            esp_restart();
             vTaskDelete(nullptr);
         },
-        "d1001_reboot", 4096, nullptr, 3, nullptr);
+        "d1001_reboot", 6144, nullptr, 3, nullptr);
+    if (ok != pdPASS) {
+        esp_restart();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,12 +2215,12 @@ void SettingsUi::CommitRotation() {
 // ---------------------------------------------------------------------------
 
 void SettingsUi::HandleAction(Action action, int index) {
-    if (closing_) {
+    if (closing_.load() || rebooting_.load()) {
         return;
     }
     switch (action) {
         case Action::Close:
-            if (operation_active_) {
+            if (operation_active_ || rebooting_.load()) {
                 return;
             }
             Close();
@@ -1999,6 +2303,7 @@ void SettingsUi::HandleAction(Action action, int index) {
             std::string ssid = pending_ssid_;
             uint8_t channel = pending_channel_;
             operation_active_ = true;
+            connect_generation_++;
             ShowConnecting(ssid);
             if (connect_cb_) {
                 connect_cb_(ssid, password, channel);
@@ -2020,6 +2325,7 @@ void SettingsUi::HandleAction(Action action, int index) {
             pending_encrypted_ = !password.empty();
             pending_channel_ = channel;
             operation_active_ = true;
+            connect_generation_++;
             ShowConnecting(ssid);
             if (connect_cb_) {
                 connect_cb_(ssid, password, channel);
@@ -2135,30 +2441,142 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowStaticIpPage();
             break;
         case Action::WifiStaticSave: {
+            if (rebooting_.load() || operation_active_) {
+                return;
+            }
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "正在升级固件，请稍后再试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
             const char* keys[4] = {"static_ip", "static_gw", "static_mask", "static_dns"};
             std::string values[4];
             for (int i = 0; i < 4; i++) {
-                values[i] = static_ta_[i] != nullptr ? lv_textarea_get_text(static_ta_[i]) : "";
+                values[i] = static_ta_[i] != nullptr ? TrimAsciiWhitespace(lv_textarea_get_text(static_ta_[i])) : "";
             }
-            if (values[0].empty() || values[1].empty() || values[2].empty()) {
-                return;  // ip/gw/mask are required
-            }
-            {
-                Settings settings("wifi", true);
-                settings.SetInt("static_en", 1);
-                for (int i = 0; i < 4; i++) {
-                    settings.SetString(keys[i], values[i]);
+            esp_ip4_addr_t check_addr;
+            bool valid_ips = true;
+            for (int i = 0; i < 3; i++) {
+                if (values[i].empty() || esp_netif_str_to_ip4(values[i].c_str(), &check_addr) != ESP_OK) {
+                    valid_ips = false;
+                    break;
                 }
             }
-            esp_restart();
+            if (valid_ips && !values[3].empty()) {
+                if (esp_netif_str_to_ip4(values[3].c_str(), &check_addr) != ESP_OK) {
+                    valid_ips = false;
+                }
+            }
+            if (!valid_ips) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "请输入有效的 IPv4 地址、网关与子网掩码");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+
+            nvs_handle_t handle = 0;
+            esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+            if (err == ESP_OK) {
+                err = nvs_set_i32(handle, "static_en", 1);
+                for (int i = 0; i < 4 && err == ESP_OK; i++) {
+                    err = nvs_set_str(handle, keys[i], values[i].c_str());
+                }
+                if (err == ESP_OK) {
+                    err = nvs_commit(handle);
+                }
+                nvs_close(handle);
+            }
+            if (err != ESP_OK) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "保存网络参数失败，请重试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("静态 IP", "已保存静态 IP，正在重启 ...");
             break;
         }
         case Action::WifiStaticUseDhcp: {
-            {
-                Settings settings("wifi", true);
-                settings.SetInt("static_en", 0);
+            if (rebooting_.load() || operation_active_) {
+                return;
             }
-            esp_restart();
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "正在升级固件，请稍后再试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            nvs_handle_t handle = 0;
+            esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+            if (err == ESP_OK) {
+                err = nvs_set_i32(handle, "static_en", 0);
+                if (err == ESP_OK) {
+                    err = nvs_commit(handle);
+                }
+                nvs_close(handle);
+            }
+            if (err != ESP_OK) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "保存网络参数失败，请重试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("静态 IP", "已切回 DHCP，正在重启 ...");
+            break;
+        }
+        case Action::WifiOtaUrl:
+            ShowOtaUrlPage();
+            break;
+        case Action::WifiOtaSave: {
+            if (rebooting_.load() || operation_active_ || textarea_ == nullptr) {
+                return;
+            }
+            std::string url = TrimAsciiWhitespace(lv_textarea_get_text(textarea_));
+            if (!wifi_config::IsValidOtaUrl(url)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, "请输入 http:// 或 https:// 开头的有效地址");
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            std::string err;
+            if (!SaveOtaUrlForReboot(url, err)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, err.c_str());
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("OTA 地址",
+                          url.empty() ? "已恢复默认服务，正在重启 ..." : "已保存服务地址，正在重启 ...");
+            break;
+        }
+        case Action::WifiOtaReset: {
+            if (rebooting_.load() || operation_active_) {
+                return;
+            }
+            std::string err;
+            if (!SaveOtaUrlForReboot("", err)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, err.c_str());
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("OTA 地址", "已恢复默认服务，正在重启 ...");
             break;
         }
         case Action::VolumeMute: {
@@ -2176,5 +2594,8 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowVolumeSettings();
             return;
         }
+        case Action::WifiScanComplete:
+        case Action::WifiConnectComplete:
+            return;
     }
 }

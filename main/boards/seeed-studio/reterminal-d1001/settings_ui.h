@@ -3,8 +3,10 @@
 
 #include "display/lcd_display.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,19 +49,36 @@ struct WifiScanItem {
     bool encrypted;
     uint8_t channel = 0;
 };
+using WifiNetworkInfo = WifiScanItem;
 
 class SettingsUi {
 public:
+    struct ScanLifetime {
+        std::mutex mu;
+        bool alive{true};
+    };
+
     using ConnectCallback = std::function<void(const std::string& ssid,
                                                const std::string& password,
                                                uint8_t channel)>;
     using CloseCallback = std::function<void()>;
+    using ScanCallback = std::function<bool(uint32_t generation,
+                                            std::vector<WifiNetworkInfo>& out_networks,
+                                            std::string& out_error)>;
     // Fonts are owned by the theme and are freed when the theme is reloaded, so
     // they are always fetched through this hook and never cached.
     using IconFontProvider = std::function<const lv_font_t*(bool large)>;
 
     SettingsUi(LcdDisplay* display, ConnectCallback connect_cb, CloseCallback close_cb);
     ~SettingsUi();
+
+    void SetScanCallback(ScanCallback cb) {
+        scan_cb_ = std::move(cb);
+    }
+
+    bool IsScanCancelled(uint32_t generation) const {
+        return !is_open_.load() || closing_.load() || generation != scan_generation_.load();
+    }
 
     void SetIconFontProvider(IconFontProvider provider) {
         icon_font_provider_ = std::move(provider);
@@ -85,14 +104,20 @@ public:
     // Opens straight on one page; the page's back arrow closes the overlay.
     void Open(SettingsPage page);
     void Close();
-    bool IsOpen() const { return root_ != nullptr; }
+    bool IsOpen() const { return is_open_.load(); }
+    uint32_t CurrentConnectGeneration() const { return connect_generation_.load(); }
 
     // Re-applies the icon font after the theme was reloaded.
     void RefreshIconFonts();
 
-    // Called from worker tasks; both take the display lock themselves.
+    // Called from worker tasks; marshaled onto LVGL thread.
+    void OnScanComplete(std::vector<WifiScanItem> results, bool success, const std::string& error, uint32_t generation);
     void OnScanComplete(std::vector<WifiScanItem> results, esp_err_t error, uint32_t generation);
-    void OnConnectResult(bool success, const std::string& message);
+    void OnConnectResult(bool success, const std::string& message,
+                         uint32_t generation = 0, bool reboot_required = false);
+    void OnConnectResult(bool success, const std::string& ssid, const std::string& ip,
+                         const std::string& error, uint32_t generation = 0,
+                         bool reboot_required = false);
 
     // Screen rotation persisted in NVS (namespace "reterminal", key "rotation").
     static RotationProfile LoadRotationProfile();
@@ -122,11 +147,16 @@ private:
         WifiStaticIp,
         WifiStaticSave,
         WifiStaticUseDhcp,
+        WifiOtaUrl,
+        WifiOtaSave,
+        WifiOtaReset,
         SleepDimCycle,
         SleepOffCycle,
         FacePick,
         FaceSave,
         FaceParamCycle,
+        WifiScanComplete,
+        WifiConnectComplete,
     };
 
     struct EventCtx {
@@ -152,6 +182,7 @@ private:
     void DrainPendingActions();
     void HandleAction(Action action, int index);
     void ShowStaticIpPage();
+    void ShowOtaUrlPage();
     void ShowFacePage();
     void Bind(lv_obj_t* obj, Action action, int index = 0,
               lv_event_code_t code = LV_EVENT_CLICKED);
@@ -177,7 +208,7 @@ private:
     lv_obj_t* MakeIconBadge(lv_obj_t* parent, const char* glyph, bool large);
     lv_obj_t* MakeIconButton(lv_obj_t* parent, const char* glyph, Action action);
     lv_obj_t* MakeSectionLabel(lv_obj_t* parent, const char* text);
-    lv_obj_t* BuildPage(const char* title, Action back_action, bool with_refresh);
+    lv_obj_t* BuildPage(const char* title, Action back_action, bool with_refresh, bool with_back = true);
     lv_obj_t* MakeCard(lv_obj_t* parent);
     // ready_action is dispatched when the keyboard's OK key is pressed.
     lv_obj_t* MakeKeyboard(lv_obj_t* parent, lv_obj_t* textarea, Action ready_action,
@@ -211,6 +242,7 @@ private:
     void ShowVolumeSettings();
     void ShowRotationConfirm();
     void CommitRotation();
+    void ShowRebooting(const char* title, const char* message);
 
     LcdDisplay* display_;
     ConnectCallback connect_cb_;
@@ -226,6 +258,10 @@ private:
     lv_obj_t* header_ = nullptr;
     lv_obj_t* body_ = nullptr;
     lv_obj_t* textarea_ = nullptr;
+    lv_obj_t* ota_status_label_ = nullptr;
+    std::string ota_status_text_;
+    lv_obj_t* static_status_label_ = nullptr;
+    std::string static_status_text_;
     lv_obj_t* keyboard_ = nullptr;
     lv_obj_t* volume_slider_ = nullptr;
     lv_obj_t* volume_value_ = nullptr;
@@ -242,9 +278,33 @@ private:
     int pending_rotation_ = 0;
     // Level restored by the mute button; only ever holds a non-zero volume.
     int volume_restore_ = 60;
+    struct PendingScanResult {
+        uint32_t generation = 0;
+        bool success = false;
+        std::vector<WifiScanItem> results;
+        std::string error;
+    };
+    struct PendingConnectResult {
+        uint32_t generation = 0;
+        bool success = false;
+        std::string message;
+        bool reboot_required = false;
+    };
+
+    ScanCallback scan_cb_;
+    std::atomic<uint32_t> scan_generation_{0};
+    std::atomic<uint32_t> connect_generation_{0};
+    std::atomic<bool> is_open_{false};
+    std::atomic<bool> closing_{false};
+    std::atomic<bool> rebooting_{false};
+    std::atomic<bool> scan_in_progress_{false};
+    std::shared_ptr<ScanLifetime> scan_lifetime_{std::make_shared<ScanLifetime>()};
+
+    std::mutex async_mutex_;
+    PendingScanResult pending_scan_result_;
+    PendingConnectResult pending_connect_result_;
+
     bool operation_active_ = false;
-    bool closing_ = false;
-    uint32_t scan_generation_ = 0;
     std::vector<std::unique_ptr<EventCtx>> event_ctx_;
     std::vector<std::pair<lv_obj_t*, bool>> icon_labels_;
     std::vector<std::unique_ptr<RetiredPage>> retired_pages_;

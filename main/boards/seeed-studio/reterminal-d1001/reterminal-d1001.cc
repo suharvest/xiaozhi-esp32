@@ -32,13 +32,18 @@
 
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <material_symbols.h>
+#include <nvs.h>
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #define TAG "ReTerminalD1001"
@@ -449,6 +454,11 @@ private:
     std::atomic<bool> powering_off_{false};
     bool power_off_armed_ = false;
 
+    std::mutex wifi_op_mutex_;
+    std::atomic<bool> suppress_config_exit_reconnect_{false};
+    std::atomic<bool> wifi_restore_pending_{false};
+    bool wifi_interrupted_by_settings_ = false;
+
     void EnableDsiPhyPower() {
         // The MIPI DSI PHY is fed by LDO3; without it the PHY stays in the
         // "no power" state and the DSI bus cannot be created.
@@ -634,6 +644,185 @@ private:
         ESP_LOGI(TAG, "Touch panel initialized");
     }
 
+    void StopConfigApSilently() {
+        struct SuppressGuard {
+            std::atomic<bool>& flag;
+            SuppressGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+            ~SuppressGuard() { flag.store(false); }
+        } guard(suppress_config_exit_reconnect_);
+        WifiManager::GetInstance().StopConfigAp();
+        in_config_mode_ = false;
+    }
+
+    bool ScanWifiNetworks(uint32_t generation, std::vector<WifiScanItem>& out_networks,
+                          std::string& out_error) {
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+            out_error = "正在升级固件，请稍候";
+            return false;
+        }
+
+        if (connect_timer_ != nullptr) {
+            esp_timer_stop(connect_timer_);
+        }
+        wifi_interrupted_by_settings_ = true;
+
+        auto& wifi_manager = WifiManager::GetInstance();
+        if (wifi_manager.IsConfigMode()) {
+            StopConfigApSilently();
+        }
+        wifi_manager.StopStation();
+
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        esp_err_t err = esp_wifi_init(&cfg);
+        if (err != ESP_OK && err != ESP_ERR_WIFI_INIT_STATE && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
+        }
+
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(err));
+            out_error = esp_err_to_name(err);
+            return false;
+        }
+
+        err = esp_wifi_start();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
+            ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+            out_error = esp_err_to_name(err);
+            return false;
+        }
+
+        // RAII guard ensuring esp_wifi_stop() is called on every exit path
+        struct WifiStopGuard {
+            ~WifiStopGuard() {
+                esp_wifi_stop();
+            }
+        } stop_guard;
+
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+
+        wifi_scan_config_t scan_cfg = {};
+        scan_cfg.show_hidden = false;
+        scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+        scan_cfg.scan_time.active.min = 0;
+        scan_cfg.scan_time.active.max = 120;
+
+        esp_err_t scan_err = ESP_FAIL;
+        for (int retry = 0; retry < 5; retry++) {
+            if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+                return false;
+            }
+            scan_err = esp_wifi_scan_start(&scan_cfg, true);
+            if (scan_err == ESP_ERR_WIFI_NOT_STARTED) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            if (scan_err == ESP_ERR_WIFI_STATE) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                continue;
+            }
+            break;
+        }
+
+        if (scan_err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(scan_err));
+            out_error = esp_err_to_name(scan_err);
+            return false;
+        }
+
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+
+        uint16_t ap_count = 0;
+        scan_err = esp_wifi_scan_get_ap_num(&ap_count);
+        if (scan_err == ESP_OK && ap_count > 0) {
+            constexpr uint16_t kMaxScan = 32;
+            uint16_t wanted = std::min<uint16_t>(ap_count, kMaxScan);
+            std::vector<wifi_ap_record_t> records(wanted);
+            scan_err = esp_wifi_scan_get_ap_records(&wanted, records.data());
+            if (scan_err == ESP_OK) {
+                for (uint16_t i = 0; i < wanted; i++) {
+                    size_t ssid_len =
+                        strnlen(reinterpret_cast<const char*>(records[i].ssid), sizeof(records[i].ssid));
+                    if (ssid_len == 0) {
+                        continue;
+                    }
+                    std::string ssid(reinterpret_cast<const char*>(records[i].ssid), ssid_len);
+                    WifiScanItem item;
+                    item.ssid = ssid;
+                    item.rssi = records[i].rssi;
+                    item.encrypted = (records[i].authmode != WIFI_AUTH_OPEN);
+                    item.channel = records[i].primary;
+
+                    bool found = false;
+                    for (auto& existing : out_networks) {
+                        if (existing.ssid == ssid) {
+                            if (item.rssi > existing.rssi) {
+                                existing.rssi = item.rssi;
+                                existing.channel = item.channel;
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        out_networks.push_back(item);
+                    }
+                }
+                std::sort(out_networks.begin(), out_networks.end(),
+                          [](const WifiScanItem& a, const WifiScanItem& b) {
+                              return a.rssi > b.rssi;
+                          });
+            }
+        }
+
+        if (scan_err != ESP_OK) {
+            out_error = esp_err_to_name(scan_err);
+            return false;
+        }
+
+        ESP_LOGI(TAG, "Scan completed, found %d networks", (int)out_networks.size());
+        return true;
+    }
+
+    void RunWifiRestore() {
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
+        wifi_restore_pending_.store(false);
+        if (settings_ui_ != nullptr && settings_ui_->IsOpen()) {
+            return;
+        }
+        if (!wifi_interrupted_by_settings_) {
+            return;
+        }
+
+        auto& wifi_manager = WifiManager::GetInstance();
+        if (wifi_manager.IsConnected()) {
+            wifi_interrupted_by_settings_ = false;
+            return;
+        }
+
+        wifi_interrupted_by_settings_ = false;
+
+        if (!wifi_manager.IsConfigMode()) {
+            if (!SsidManager::GetInstance().GetSsidList().empty()) {
+                if (connect_timer_ != nullptr) {
+                    esp_timer_start_once(connect_timer_, 20 * 1000 * 1000ULL);
+                }
+                wifi_manager.StartStation();
+                ApplyStaticIpIfConfigured();
+            } else {
+                StartWifiConfigMode();
+            }
+        }
+    }
+
     void OpenSettings(SettingsPage page) {
         if (settings_ui_ == nullptr) {
             settings_ui_.reset(new SettingsUi(
@@ -642,13 +831,28 @@ private:
                     ConnectFromSettings(ssid, password, channel);
                 },
                 [this]() {
-                    display_->SetStatusBarEntriesHidden(false);
-                    auto& wifi_manager = WifiManager::GetInstance();
-                    if (!wifi_manager.IsConnected() && !wifi_manager.IsConfigMode()) {
-                        wifi_manager.StartStation();
-                        ApplyStaticIpIfConfigured();
+                    if (display_ != nullptr) {
+                        display_->SetStatusBarEntriesHidden(false);
+                    }
+                    if (!wifi_restore_pending_.exchange(true)) {
+                        BaseType_t ok = xTaskCreate(
+                            [](void* arg) {
+                                auto* board = static_cast<ReTerminalD1001Board*>(arg);
+                                board->RunWifiRestore();
+                                vTaskDelete(nullptr);
+                            },
+                            "d1001_wifi_restore", 8192, this, 3, nullptr);
+                        if (ok != pdPASS) {
+                            wifi_restore_pending_.store(false);
+                            ESP_LOGE(TAG, "Failed to create d1001_wifi_restore task");
+                        }
                     }
                 }));
+            settings_ui_->SetScanCallback(
+                [this](uint32_t generation, std::vector<WifiNetworkInfo>& out_networks,
+                       std::string& out_error) -> bool {
+                    return ScanWifiNetworks(generation, out_networks, out_error);
+                });
             settings_ui_->SetIconFontProvider(
                 [this](bool large) { return display_->GetIconFont(large); });
             settings_ui_->SetPowerSaveChangedCallback([this]() { ApplyPowerSaveConfig(); });
@@ -683,17 +887,20 @@ private:
     // Runs on a worker task: swap the credentials in, restart the station and
     // wait for the link. On failure the previous credentials are restored.
     void ConnectFromSettings(const std::string& ssid, const std::string& password, uint8_t channel) {
-        auto* request = new ConnectRequest{this, ssid, password, channel};
+        uint32_t gen = (settings_ui_ != nullptr) ? settings_ui_->CurrentConnectGeneration() : 0;
+        auto* request = new ConnectRequest{this, ssid, password, channel, gen};
         BaseType_t ok = xTaskCreate(
             [](void* arg) {
                 std::unique_ptr<ConnectRequest> request(static_cast<ConnectRequest*>(arg));
                 request->board->RunConnect(*request);
                 vTaskDelete(nullptr);
             },
-            "d1001_wifi_set", 4096, request, 3, nullptr);
+            "d1001_wifi_set", 8192, request, 3, nullptr);
         if (ok != pdPASS) {
             delete request;
-            settings_ui_->OnConnectResult(false, "无法启动连接任务");
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, ssid, "", "无法启动连接任务", gen);
+            }
         }
     }
 
@@ -702,83 +909,164 @@ private:
         std::string ssid;
         std::string password;
         uint8_t channel = 0;
+        uint32_t generation = 0;
     };
 
     void RunConnect(const ConnectRequest& request) {
-        auto& ssid_manager = SsidManager::GetInstance();
-
-        // 1. Reset protocol if application was active
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
         auto& app = Application::GetInstance();
-        auto state = app.GetDeviceState();
-        if (state == kDeviceStateIdle || state == kDeviceStateListening ||
-            state == kDeviceStateSpeaking) {
-            app.ResetProtocol();
+        if (app.GetDeviceState() == kDeviceStateUpgrading) {
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "", "正在升级固件，请稍后再试",
+                                              request.generation);
+            }
+            return;
         }
 
-        // 2. Stop any existing station or config AP so state machine starts fresh
+        if (connect_timer_ != nullptr) {
+            esp_timer_stop(connect_timer_);
+        }
+        wifi_interrupted_by_settings_ = true;
+
         auto& wifi_manager = WifiManager::GetInstance();
         if (wifi_manager.IsConfigMode()) {
-            wifi_manager.StopConfigAp();
+            StopConfigApSilently();
         }
         wifi_manager.StopStation();
 
-        // 3. Snapshot previous entry in SsidManager (if it existed) for rollback
-        bool existed = false;
-        std::string old_password;
-        uint8_t old_channel = 0;
-        for (const auto& item : ssid_manager.GetSsidList()) {
-            if (item.ssid == request.ssid) {
-                existed = true;
-                old_password = item.password;
-                old_channel = item.channel;
-                break;
+        struct ScheduleSync {
+            SemaphoreHandle_t sem = nullptr;
+            std::atomic<bool> abort_connect{false};
+            std::atomic<bool> reboot_on_success{false};
+            std::atomic<bool> timed_out{false};
+            ScheduleSync() { sem = xSemaphoreCreateBinary(); }
+            ~ScheduleSync() {
+                if (sem != nullptr) {
+                    vSemaphoreDelete(sem);
+                }
             }
+        };
+        auto sync = std::make_shared<ScheduleSync>();
+        app.Schedule([&app, sync]() {
+            if (sync->timed_out.load()) {
+                return;
+            }
+            auto state = app.GetDeviceState();
+            if (state == kDeviceStateUpgrading || state == kDeviceStateFatalError) {
+                sync->abort_connect.store(true);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            if (state == kDeviceStateActivating) {
+                // ActivationTask runs on its own task and may call InitializeProtocol()
+                // or access ota_/protocol_. Do not ResetProtocol() or force state out
+                // of Activating; reboot cleanly onto the new Wi-Fi after connecting.
+                sync->reboot_on_success.store(true);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+                app.SetDeviceState(kDeviceStateWifiConfiguring);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            app.ResetProtocol();
+            app.Schedule([&app, sync]() {
+                if (sync->timed_out.load()) {
+                    return;
+                }
+                auto s = app.GetDeviceState();
+                if (s == kDeviceStateConnecting || s == kDeviceStateListening ||
+                    s == kDeviceStateSpeaking || s == kDeviceStateNotifying) {
+                    app.SetDeviceState(kDeviceStateIdle);
+                }
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.SetDeviceState(kDeviceStateWifiConfiguring);
+                }
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+            });
+        });
+        if (sync->sem == nullptr || xSemaphoreTake(sync->sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            sync->timed_out.store(true);
+            sync->reboot_on_success.store(true);
+        }
+        const bool abort_connect = sync->abort_connect.load();
+        const bool reboot_on_success = sync->reboot_on_success.load();
+        if (abort_connect) {
+            wifi_interrupted_by_settings_ = false;
+            if (!SsidManager::GetInstance().GetSsidList().empty()) {
+                wifi_manager.StartStation();
+                ApplyStaticIpIfConfigured();
+            }
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "",
+                                              "当前状态无法切换网络，请稍后再试",
+                                              request.generation);
+            }
+            return;
         }
 
-        // Add the new SSID with channel hint to SsidManager (placed at index 0)
+        auto& ssid_manager = SsidManager::GetInstance();
+        const auto prev_ssids = ssid_manager.GetSsidList();
+
         ssid_manager.AddSsid(request.ssid, request.password, request.channel);
 
         ESP_LOGI(TAG, "Connecting to %s (channel %u) from settings UI", request.ssid.c_str(),
                  request.channel);
 
-        // 4. Start station cleanly
         wifi_manager.StartStation();
         ApplyStaticIpIfConfigured();
 
-        // 5. Poll for connection (up to 20 seconds)
         bool success = false;
-        for (int i = 0; i < 200; i++) {
+        std::string ip;
+        for (int i = 0; i < 40; i++) {
+            vTaskDelay(pdMS_TO_TICKS(500));
             if (wifi_manager.IsConnected() && wifi_manager.GetSsid() == request.ssid) {
-                success = true;
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-
-        std::string message;
-        if (success) {
-            message = "已连接到 " + request.ssid + "\nIP: " + wifi_manager.GetIpAddress();
-        } else {
-            message = "无法连接到 " + request.ssid + "，请检查密码后重试";
-            // Roll back SsidManager so a bad credential doesn't persist
-            const auto& list = ssid_manager.GetSsidList();
-            for (size_t i = 0; i < list.size(); i++) {
-                if (list[i].ssid == request.ssid) {
-                    ssid_manager.RemoveSsid((int)i);
+                ip = wifi_manager.GetIpAddress();
+                if (!ip.empty() && ip != "0.0.0.0") {
+                    success = true;
                     break;
                 }
             }
-            if (existed) {
-                ssid_manager.AddSsid(request.ssid, old_password, old_channel);
+        }
+
+        if (success) {
+            ApplyStaticIpIfConfigured();
+            wifi_interrupted_by_settings_ = false;
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(true, request.ssid, ip, "", request.generation,
+                                              reboot_on_success);
             }
-            // Stop and restart station with original credentials if any exist
+            if (reboot_on_success && (settings_ui_ == nullptr || !settings_ui_->IsOpen())) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                app.Schedule([]() { Application::GetInstance().Reboot(); });
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                esp_restart();
+            }
+        } else {
             wifi_manager.StopStation();
+            ssid_manager.Clear();
+            for (auto it = prev_ssids.rbegin(); it != prev_ssids.rend(); ++it) {
+                ssid_manager.AddSsid(it->ssid, it->password, it->channel);
+            }
             if (!ssid_manager.GetSsidList().empty()) {
                 wifi_manager.StartStation();
                 ApplyStaticIpIfConfigured();
             }
+            wifi_interrupted_by_settings_ = true;
+            std::string error_msg = "无法连接到 " + request.ssid + "，请检查密码后重试";
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "", error_msg, request.generation);
+            }
         }
-        settings_ui_->OnConnectResult(success, message);
     }
 
     void InitializeButtons() {
@@ -787,7 +1075,8 @@ private:
                 power_save_timer_->WakeUp();
             }
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
+            if (app.GetDeviceState() == kDeviceStateStarting &&
+                (settings_ui_ == nullptr || !settings_ui_->IsOpen())) {
                 EnterWifiConfigMode();
                 return;
             }
@@ -846,7 +1135,7 @@ private:
                 board->powering_off_ = false;
                 vTaskDelete(nullptr);
             },
-            "d1001_poweroff", 3072, this, 5, nullptr);
+            "d1001_poweroff", 6144, this, 5, nullptr);
         if (ok != pdPASS) {
             powering_off_ = false;
         }
@@ -1022,7 +1311,10 @@ public:
         std::string gw = settings.GetString("static_gw", "");
         std::string mask = settings.GetString("static_mask", "");
         std::string dns = settings.GetString("static_dns", "");
-        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_RMT");
+        if (netif == nullptr) {
+            netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        }
         if (netif == nullptr || ip.empty() || gw.empty() || mask.empty()) {
             ESP_LOGW(TAG, "Static IP enabled but incomplete, keeping DHCP");
             return;
@@ -1046,8 +1338,180 @@ public:
         ESP_LOGI(TAG, "Static IP %s (gw %s) applied, DHCP disabled", ip.c_str(), gw.c_str());
     }
 
+    static bool ReadNvsStringSafe(nvs_handle_t handle, const char* key, std::string& out) {
+        size_t required_size = 0;
+        esp_err_t err = nvs_get_str(handle, key, nullptr, &required_size);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            out.clear();
+            return true;
+        }
+        if (err != ESP_OK || required_size == 0) {
+            return false;
+        }
+        std::vector<char> buf(required_size);
+        err = nvs_get_str(handle, key, buf.data(), &required_size);
+        if (err != ESP_OK) {
+            return false;
+        }
+        out.assign(buf.data());
+        while (!out.empty() && out.back() == '\0') {
+            out.pop_back();
+        }
+        return true;
+    }
+
+    bool ApplyPendingOtaCacheInvalidationAtBoot() {
+        std::string current_ota_url;
+        uint8_t ota_dirty = 0;
+        bool wifi_read_ok = false;
+        nvs_handle_t wifi_handle = 0;
+        esp_err_t wifi_err = nvs_open("wifi", NVS_READONLY, &wifi_handle);
+        if (wifi_err == ESP_ERR_NVS_NOT_FOUND) {
+            wifi_read_ok = true;
+        } else if (wifi_err == ESP_OK) {
+            wifi_read_ok = ReadNvsStringSafe(wifi_handle, "ota_url", current_ota_url);
+            esp_err_t dirty_err = nvs_get_u8(wifi_handle, "ota_dirty", &ota_dirty);
+            if (dirty_err != ESP_OK && dirty_err != ESP_ERR_NVS_NOT_FOUND) {
+                wifi_read_ok = false;
+            }
+            nvs_close(wifi_handle);
+        }
+
+        std::string last_ota_url;
+        uint8_t ota_applied = 0;
+        bool rt_read_ok = false;
+        nvs_handle_t rt_handle = 0;
+        esp_err_t rt_err = nvs_open("reterminal", NVS_READONLY, &rt_handle);
+        if (rt_err == ESP_ERR_NVS_NOT_FOUND) {
+            rt_read_ok = true;
+        } else if (rt_err == ESP_OK) {
+            rt_read_ok = ReadNvsStringSafe(rt_handle, "last_ota_url", last_ota_url);
+            esp_err_t applied_err = nvs_get_u8(rt_handle, "ota_applied", &ota_applied);
+            if (applied_err != ESP_OK && applied_err != ESP_ERR_NVS_NOT_FOUND) {
+                rt_read_ok = false;
+            }
+            nvs_close(rt_handle);
+        }
+
+        if (!wifi_read_ok || !rt_read_ok) {
+            ESP_LOGE(TAG, "Fail-closed: skipping boot network start due to NVS read failure");
+            return false;
+        }
+
+        if (ota_dirty == 0 && ota_applied == 0) {
+            // Baseline initialization on first boot without wiping caches
+            if (nvs_open("reterminal", NVS_READWRITE, &rt_handle) == ESP_OK) {
+                nvs_set_str(rt_handle, "last_ota_url", current_ota_url.c_str());
+                nvs_set_u8(rt_handle, "ota_applied", 1);
+                nvs_commit(rt_handle);
+                nvs_close(rt_handle);
+            }
+            return true;
+        }
+
+        if (ota_dirty != 0 || current_ota_url != last_ota_url) {
+            ESP_LOGI(TAG, "Invalidating protocol caches at boot (dirty=%u, url: '%s' -> '%s')",
+                     (unsigned)ota_dirty, last_ota_url.c_str(), current_ota_url.c_str());
+            bool erase_ok = true;
+
+            // Clear websocket namespace
+            {
+                nvs_handle_t h = 0;
+                esp_err_t err = nvs_open("websocket", NVS_READWRITE, &h);
+                if (err == ESP_OK) {
+                    if (nvs_erase_all(h) != ESP_OK || nvs_commit(h) != ESP_OK) {
+                        // Fallback: overwrite main key with empty string
+                        if (nvs_set_str(h, "url", "") != ESP_OK || nvs_commit(h) != ESP_OK) {
+                            erase_ok = false;
+                        }
+                    }
+                    nvs_close(h);
+                } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                    erase_ok = false;
+                }
+            }
+
+            // Clear mqtt namespace
+            {
+                nvs_handle_t h = 0;
+                esp_err_t err = nvs_open("mqtt", NVS_READWRITE, &h);
+                if (err == ESP_OK) {
+                    if (nvs_erase_all(h) != ESP_OK || nvs_commit(h) != ESP_OK) {
+                        // Fallback: overwrite main key with empty string
+                        if (nvs_set_str(h, "endpoint", "") != ESP_OK || nvs_commit(h) != ESP_OK) {
+                            erase_ok = false;
+                        }
+                    }
+                    nvs_close(h);
+                } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                    erase_ok = false;
+                }
+            }
+
+            if (erase_ok) {
+                if (nvs_open("reterminal", NVS_READWRITE, &rt_handle) == ESP_OK) {
+                    nvs_set_str(rt_handle, "last_ota_url", current_ota_url.c_str());
+                    nvs_set_u8(rt_handle, "ota_applied", 1);
+                    nvs_commit(rt_handle);
+                    nvs_close(rt_handle);
+                }
+                if (nvs_open("wifi", NVS_READWRITE, &wifi_handle) == ESP_OK) {
+                    nvs_set_u8(wifi_handle, "ota_dirty", 0);
+                    nvs_commit(wifi_handle);
+                    nvs_close(wifi_handle);
+                }
+                ESP_LOGI(TAG, "Protocol caches cleared successfully at boot");
+                return true;
+            } else {
+                ESP_LOGE(TAG, "Failed to completely clear protocol caches at boot; fail-closed");
+                return false;
+            }
+        }
+        return true;
+    }
+
     virtual void StartNetwork() override {
+        bool ota_cache_ok = ApplyPendingOtaCacheInvalidationAtBoot();
         WifiBoard::StartNetwork();
+        if (!ota_cache_ok) {
+            if (connect_timer_ != nullptr) {
+                esp_timer_stop(connect_timer_);
+            }
+            auto& wifi_manager = WifiManager::GetInstance();
+            wifi_manager.StopStation();
+            if (wifi_manager.IsConfigMode()) {
+                StopConfigApSilently();
+            }
+            Application::GetInstance().Schedule([]() {
+                Application::GetInstance().Alert("存储异常", "旧服务缓存清理失败，请在网络设置中重新保存 OTA 地址", "cancel");
+            });
+        }
+        WifiManager::GetInstance().SetEventCallback([this](WifiEvent event, const std::string& data) {
+            switch (event) {
+                case WifiEvent::Scanning:
+                    OnNetworkEvent(NetworkEvent::Scanning);
+                    break;
+                case WifiEvent::Connecting:
+                    OnNetworkEvent(NetworkEvent::Connecting, data);
+                    break;
+                case WifiEvent::Connected:
+                    OnNetworkEvent(NetworkEvent::Connected, data);
+                    break;
+                case WifiEvent::Disconnected:
+                    OnNetworkEvent(NetworkEvent::Disconnected);
+                    break;
+                case WifiEvent::ConfigModeEnter:
+                    OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
+                    break;
+                case WifiEvent::ConfigModeExit:
+                    if (suppress_config_exit_reconnect_.load()) {
+                        in_config_mode_ = false;
+                        return;
+                    }
+                    OnNetworkEvent(NetworkEvent::WifiConfigModeExit);
+                    break;
+            }
+        });
         ApplyStaticIpIfConfigured();
         if (push_panel_ == nullptr && display_ != nullptr) {
 #if !CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
