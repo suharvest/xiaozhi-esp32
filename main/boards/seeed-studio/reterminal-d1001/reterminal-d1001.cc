@@ -644,6 +644,21 @@ private:
         ESP_LOGI(TAG, "Touch panel initialized");
     }
 
+    void ClearCoprocessorStaConfig() {
+        // ESP32-C6 factory esp-hosted 2.3.0 auto-connects to whatever STA
+        // config remains in C6 NVS on WIFI_EVENT_STA_START, which causes
+        // esp_wifi_scan_start() on P4 to fail with ESP_ERR_WIFI_STATE (0x3006)
+        // and leaves WifiStation permanently stuck without starting its retry
+        // timer. Clearing STA config before starting STA prevents that.
+        esp_wifi_disconnect();
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        wifi_config_t empty_sta_cfg = {};
+        esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &empty_sta_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "ClearCoprocessorStaConfig failed: %s", esp_err_to_name(err));
+        }
+    }
+
     void StopConfigApSilently() {
         struct SuppressGuard {
             std::atomic<bool>& flag;
@@ -671,18 +686,47 @@ private:
         wifi_interrupted_by_settings_ = true;
 
         auto& wifi_manager = WifiManager::GetInstance();
+        if (!wifi_manager.IsInitialized()) {
+            ESP_LOGE(TAG, "Wi-Fi driver not initialized yet");
+            out_error = "Wi-Fi 尚未就绪";
+            return false;
+        }
         if (wifi_manager.IsConfigMode()) {
             StopConfigApSilently();
         }
         wifi_manager.StopStation();
 
-        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        esp_err_t err = esp_wifi_init(&cfg);
-        if (err != ESP_OK && err != ESP_ERR_WIFI_INIT_STATE && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "esp_wifi_init: %s", esp_err_to_name(err));
+        // Ensure a default STA netif exists while scanning (WifiStation::Stop()
+        // destroys it), and tear down any temporary netif we created on exit so
+        // WifiStation::Start() does not leak a duplicate WIFI_STA_DEF handle.
+        esp_netif_t* temp_sta_netif = nullptr;
+        if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == nullptr &&
+            esp_netif_get_handle_from_ifkey("WIFI_STA_RMT") == nullptr) {
+            temp_sta_netif = esp_netif_create_default_wifi_sta();
         }
 
-        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        // RAII guard ensuring Wi-Fi is stopped (if started) and any temporary
+        // STA netif is destroyed on every exit path.
+        struct WifiScanCleanupGuard {
+            bool wifi_started = false;
+            esp_netif_t* temp_netif = nullptr;
+            ~WifiScanCleanupGuard() {
+                if (wifi_started) {
+                    esp_wifi_scan_stop();
+                    esp_wifi_stop();
+                }
+                if (temp_netif != nullptr) {
+                    esp_netif_destroy_default_wifi(temp_netif);
+                }
+            }
+        } cleanup_guard{false, temp_sta_netif};
+
+        // Clear any stale STA config on the ESP32-C6 coprocessor so it cannot
+        // auto-connect to an old/factory SSID on WIFI_EVENT_STA_START and
+        // abort our scan with 0 APs or ESP_ERR_WIFI_STATE (0x3006).
+        ClearCoprocessorStaConfig();
+
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(err));
             out_error = esp_err_to_name(err);
@@ -695,13 +739,13 @@ private:
             out_error = esp_err_to_name(err);
             return false;
         }
+        cleanup_guard.wifi_started = true;
 
-        // RAII guard ensuring esp_wifi_stop() is called on every exit path
-        struct WifiStopGuard {
-            ~WifiStopGuard() {
-                esp_wifi_stop();
-            }
-        } stop_guard;
+        // Give C6 a brief window to finish STA_START and explicitly cancel any
+        // in-progress connect/scan before starting our blocking scan.
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_wifi_disconnect();
+        esp_wifi_scan_stop();
 
         if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
             return false;
@@ -710,38 +754,58 @@ private:
         wifi_scan_config_t scan_cfg = {};
         scan_cfg.show_hidden = false;
         scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-        scan_cfg.scan_time.active.min = 0;
-        scan_cfg.scan_time.active.max = 120;
+        scan_cfg.scan_time.active.min = 100;
+        scan_cfg.scan_time.active.max = 300;
 
-        esp_err_t scan_err = ESP_FAIL;
-        for (int retry = 0; retry < 5; retry++) {
-            if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
-                return false;
+        auto run_blocking_scan = [&](const wifi_scan_config_t* cfg) -> esp_err_t {
+            esp_err_t res = ESP_FAIL;
+            for (int retry = 0; retry < 5; retry++) {
+                if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+                    return ESP_ERR_INVALID_STATE;
+                }
+                res = esp_wifi_scan_start(cfg, true);
+                if (res == ESP_ERR_WIFI_NOT_STARTED) {
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                    continue;
+                }
+                if (res == ESP_ERR_WIFI_STATE) {
+                    ESP_LOGW(TAG, "Scan busy (ESP_ERR_WIFI_STATE), disconnecting and retrying (%d/5)",
+                             retry + 1);
+                    esp_wifi_disconnect();
+                    esp_wifi_scan_stop();
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                    continue;
+                }
+                break;
             }
-            scan_err = esp_wifi_scan_start(&scan_cfg, true);
-            if (scan_err == ESP_ERR_WIFI_NOT_STARTED) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
-            if (scan_err == ESP_ERR_WIFI_STATE) {
-                vTaskDelay(pdMS_TO_TICKS(200));
-                continue;
-            }
-            break;
+            return res;
+        };
+
+        esp_err_t scan_err = run_blocking_scan(&scan_cfg);
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
         }
-
         if (scan_err != ESP_OK) {
             ESP_LOGE(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(scan_err));
             out_error = esp_err_to_name(scan_err);
             return false;
         }
 
-        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
-            return false;
-        }
-
         uint16_t ap_count = 0;
         scan_err = esp_wifi_scan_get_ap_num(&ap_count);
+        if (scan_err == ESP_OK && ap_count == 0 &&
+            (settings_ui_ == nullptr || !settings_ui_->IsScanCancelled(generation))) {
+            ESP_LOGW(TAG, "Active scan returned 0 APs; retrying with default scan config");
+            esp_err_t fallback_err = run_blocking_scan(nullptr);
+            if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+                return false;
+            }
+            if (fallback_err == ESP_OK) {
+                scan_err = esp_wifi_scan_get_ap_num(&ap_count);
+            } else {
+                ESP_LOGW(TAG, "Fallback default scan failed: %s", esp_err_to_name(fallback_err));
+            }
+        }
         if (scan_err == ESP_OK && ap_count > 0) {
             constexpr uint16_t kMaxScan = 32;
             uint16_t wanted = std::min<uint16_t>(ap_count, kMaxScan);
@@ -815,6 +879,7 @@ private:
                 if (connect_timer_ != nullptr) {
                     esp_timer_start_once(connect_timer_, 20 * 1000 * 1000ULL);
                 }
+                ClearCoprocessorStaConfig();
                 wifi_manager.StartStation();
                 ApplyStaticIpIfConfigured();
             } else {
@@ -1017,28 +1082,72 @@ private:
         auto& ssid_manager = SsidManager::GetInstance();
         const auto prev_ssids = ssid_manager.GetSsidList();
 
+        // Keep only the requested SSID in SsidManager while connecting so
+        // WifiStation::HandleScanResult() (which sorts by RSSI) cannot hijack
+        // the attempt onto a stronger previously saved network.
+        ssid_manager.Clear();
         ssid_manager.AddSsid(request.ssid, request.password, request.channel);
 
         ESP_LOGI(TAG, "Connecting to %s (channel %u) from settings UI", request.ssid.c_str(),
                  request.channel);
 
+        ClearCoprocessorStaConfig();
         wifi_manager.StartStation();
         ApplyStaticIpIfConfigured();
 
         bool success = false;
         std::string ip;
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 60; i++) {
             vTaskDelay(pdMS_TO_TICKS(500));
-            if (wifi_manager.IsConnected() && wifi_manager.GetSsid() == request.ssid) {
-                ip = wifi_manager.GetIpAddress();
-                if (!ip.empty() && ip != "0.0.0.0") {
-                    success = true;
-                    break;
+            if (wifi_manager.IsConnected()) {
+                std::string connected_ssid = wifi_manager.GetSsid();
+                if (connected_ssid.empty()) {
+                    wifi_ap_record_t ap_info = {};
+                    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                        connected_ssid.assign(
+                            reinterpret_cast<const char*>(ap_info.ssid),
+                            strnlen(reinterpret_cast<const char*>(ap_info.ssid),
+                                    sizeof(ap_info.ssid)));
+                    }
+                }
+                if (connected_ssid == request.ssid) {
+                    ip = wifi_manager.GetIpAddress();
+                    if (!ip.empty() && ip != "0.0.0.0") {
+                        success = true;
+                        break;
+                    }
+                }
+            } else if (i == 8 || i == 24) {
+                // On ESP32-C6 esp-hosted 2.3.0, WifiStation's initial StartScan()
+                // right after STA_START can fail with ESP_ERR_WIFI_STATE (12294),
+                // and the subsequent reason:8 disconnect can hit ESP_ERR_WIFI_SSID
+                // (12298), leaving WifiStation without a retry timer. Kicking an
+                // async full scan here delivers WIFI_EVENT_SCAN_DONE to WifiStation.
+                ESP_LOGW(TAG, "Connect still pending at %ds; kicking async scan for %s",
+                         (i + 1) / 2, request.ssid.c_str());
+                esp_wifi_disconnect();
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_err_t kick_err = esp_wifi_scan_start(nullptr, false);
+                if (kick_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Kick scan returned: %s", esp_err_to_name(kick_err));
                 }
             }
         }
 
         if (success) {
+            // Restore other previously saved networks behind the newly connected one.
+            uint8_t connected_ch = request.channel;
+            if (int ch = wifi_manager.GetChannel(); ch > 0) {
+                connected_ch = static_cast<uint8_t>(ch);
+            }
+            ssid_manager.Clear();
+            for (auto it = prev_ssids.rbegin(); it != prev_ssids.rend(); ++it) {
+                if (it->ssid != request.ssid) {
+                    ssid_manager.AddSsid(it->ssid, it->password, it->channel);
+                }
+            }
+            ssid_manager.AddSsid(request.ssid, request.password, connected_ch);
+
             ApplyStaticIpIfConfigured();
             wifi_interrupted_by_settings_ = false;
             if (settings_ui_ != nullptr) {
@@ -1058,6 +1167,7 @@ private:
                 ssid_manager.AddSsid(it->ssid, it->password, it->channel);
             }
             if (!ssid_manager.GetSsidList().empty()) {
+                ClearCoprocessorStaConfig();
                 wifi_manager.StartStation();
                 ApplyStaticIpIfConfigured();
             }
@@ -1485,6 +1595,37 @@ public:
             Application::GetInstance().Schedule([]() {
                 Application::GetInstance().Alert("存储异常", "旧服务缓存清理失败，请在网络设置中重新保存 OTA 地址", "cancel");
             });
+        } else {
+            auto& wifi_manager = WifiManager::GetInstance();
+            if (!wifi_manager.IsConfigMode() && !SsidManager::GetInstance().GetSsidList().empty()) {
+                // Watchdog for ESP32-C6 esp-hosted 2.3.0: if WifiStation's boot
+                // StartScan() fails with ESP_ERR_WIFI_STATE (12294) and stalls,
+                // kick an async scan after C6 settles so WifiStation recovers.
+                xTaskCreate(
+                    [](void* arg) {
+                        auto* board = static_cast<ReTerminalD1001Board*>(arg);
+                        const int delays_ms[] = {5000, 7000};
+                        for (int d : delays_ms) {
+                            vTaskDelay(pdMS_TO_TICKS(d));
+                            std::lock_guard<std::mutex> lock(board->wifi_op_mutex_);
+                            auto& wm = WifiManager::GetInstance();
+                            if (wm.IsConnected() || wm.IsConfigMode() ||
+                                (board->settings_ui_ != nullptr &&
+                                 board->settings_ui_->IsOpen())) {
+                                break;
+                            }
+                            ESP_LOGW(TAG, "Boot Wi-Fi still not connected; kicking async scan");
+                            esp_wifi_disconnect();
+                            vTaskDelay(pdMS_TO_TICKS(200));
+                            esp_err_t err = esp_wifi_scan_start(nullptr, false);
+                            if (err != ESP_OK) {
+                                ESP_LOGW(TAG, "Boot kick scan returned: %s", esp_err_to_name(err));
+                            }
+                        }
+                        vTaskDelete(nullptr);
+                    },
+                    "d1001_wifi_kick", 4096, this, 3, nullptr);
+            }
         }
         WifiManager::GetInstance().SetEventCallback([this](WifiEvent event, const std::string& data) {
             switch (event) {
