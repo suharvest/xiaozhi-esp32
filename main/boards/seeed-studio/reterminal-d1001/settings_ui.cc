@@ -7,9 +7,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
-#include <esp_mac.h>
 #include <esp_netif.h>
-#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <material_symbols.h>
@@ -2080,21 +2078,30 @@ void SettingsUi::ShowDisplaySettings() {
         lv_obj_set_style_text_opa(trailing, LV_OPA_40, 0);
 
         if (device_info_expanded_) {
-            uint8_t mac[6] = {};
-            auto is_zero = [](const uint8_t m[6]) {
-                return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0;
-            };
             std::string mac_str = "未获取";
-            if ((esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK && !is_zero(mac)) ||
-                (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK && !is_zero(mac))) {
-                char buf[18];
-                snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
-                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                mac_str = buf;
-            }
-            std::string ip_str = WifiManager::GetInstance().GetIpAddress();
-            if (ip_str.empty()) {
-                ip_str = "未连接";
+            std::string ip_str = "未连接";
+            // Read MAC and IP from the local STA netif so LVGL never blocks on
+            // an ESP-Hosted C6 RPC or races with WifiStation's cached IP string.
+            esp_netif_t* sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (sta_netif != nullptr) {
+                uint8_t mac[6] = {};
+                auto is_zero = [](const uint8_t m[6]) {
+                    return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0;
+                };
+                if (esp_netif_get_mac(sta_netif, mac) == ESP_OK && !is_zero(mac)) {
+                    char buf[18];
+                    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                    mac_str = buf;
+                }
+                esp_netif_ip_info_t ip_info = {};
+                if (WifiManager::GetInstance().IsConnected() &&
+                    esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK &&
+                    ip_info.ip.addr != 0) {
+                    char ip_buf[16];
+                    esp_ip4addr_ntoa(&ip_info.ip, ip_buf, sizeof(ip_buf));
+                    ip_str = ip_buf;
+                }
             }
 
             lv_obj_t* detail_card = MakeCard(content);
