@@ -152,6 +152,7 @@ private:
         WifiOtaReset,
         SleepDimCycle,
         SleepOffCycle,
+        DeviceInfoToggle,
         FacePick,
         FaceSave,
         FaceParamCycle,
@@ -276,6 +277,7 @@ private:
     bool pending_encrypted_ = true;
     uint8_t pending_channel_ = 0;
     int pending_rotation_ = 0;
+    bool device_info_expanded_ = false;
     // Level restored by the mute button; only ever holds a non-zero volume.
     int volume_restore_ = 60;
     struct PendingScanResult {

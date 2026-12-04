@@ -7,13 +7,16 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
+#include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <material_symbols.h>
 #include <nvs.h>
 #include <ota_url.h>
 #include <ssid_manager.h>
+#include <wifi_manager.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -960,6 +963,7 @@ void SettingsUi::Open(SettingsPage page) {
         async_scheduled_ = false;
     }
     pending_face_mode_ = -1;
+    device_info_expanded_ = false;
     ESP_LOGI(TAG, "Opening settings overlay on page %d", static_cast<int>(page));
 
     lv_obj_t* screen = lv_screen_active();
@@ -2038,6 +2042,97 @@ void SettingsUi::ShowDisplaySettings() {
                    rotation_changed ? "保存屏幕方向并重启" : "屏幕方向已是当前设置",
                    Action::RotationSave, 0, rotation_changed);
     lv_obj_set_height(save_btn, 64);
+
+    MakeSectionLabel(content, "设备信息");
+    {
+        lv_obj_t* toggle_card = MakeCard(content);
+        lv_obj_set_height(toggle_card, 68);
+        lv_obj_set_style_pad_hor(toggle_card, 16, 0);
+        lv_obj_set_style_pad_ver(toggle_card, 0, 0);
+        lv_obj_set_style_pad_column(toggle_card, 12, 0);
+        lv_obj_set_flex_flow(toggle_card, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(toggle_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_flag(toggle_card, LV_OBJ_FLAG_CLICKABLE);
+        Bind(toggle_card, Action::DeviceInfoToggle, 0);
+
+        lv_obj_t* badge = MakeIconBadge(toggle_card, MATERIAL_SYMBOLS_INFO, false);
+        lv_obj_set_size(badge, 40, 40);
+        lv_obj_set_style_bg_color(badge, IconBadgeNeutralColor(), 0);
+        lv_obj_t* badge_icon = lv_obj_get_child(badge, 0);
+        if (badge_icon != nullptr) {
+            lv_obj_set_style_text_color(badge_icon, ThemeTextColor(), 0);
+        }
+
+        lv_obj_t* title_label = lv_label_create(toggle_card);
+        lv_label_set_text(title_label, "网络与 MAC 地址");
+        lv_obj_set_style_text_color(title_label, ThemeTextColor(), 0);
+        lv_obj_set_flex_grow(title_label, 1);
+        lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_LEFT, 0);
+
+        lv_obj_t* state_label = lv_label_create(toggle_card);
+        lv_label_set_text(state_label, device_info_expanded_ ? "收起" : "展开");
+        lv_obj_set_style_text_color(state_label, ThemeTextColor(), 0);
+        lv_obj_set_style_text_opa(state_label, LV_OPA_70, 0);
+
+        lv_obj_t* trailing = MakeIconLabel(toggle_card, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, false);
+        lv_obj_set_style_text_opa(trailing, LV_OPA_40, 0);
+
+        if (device_info_expanded_) {
+            uint8_t mac[6] = {};
+            auto is_zero = [](const uint8_t m[6]) {
+                return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0;
+            };
+            std::string mac_str = "未获取";
+            if ((esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK && !is_zero(mac)) ||
+                (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK && !is_zero(mac))) {
+                char buf[18];
+                snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                mac_str = buf;
+            }
+            std::string ip_str = WifiManager::GetInstance().GetIpAddress();
+            if (ip_str.empty()) {
+                ip_str = "未连接";
+            }
+
+            lv_obj_t* detail_card = MakeCard(content);
+            lv_obj_set_height(detail_card, LV_SIZE_CONTENT);
+            lv_obj_set_flex_flow(detail_card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(detail_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_START);
+            lv_obj_set_style_pad_hor(detail_card, 18, 0);
+            lv_obj_set_style_pad_ver(detail_card, 14, 0);
+            lv_obj_set_style_pad_row(detail_card, 12, 0);
+
+            auto add_info_row = [&](const char* key, const std::string& val) {
+                lv_obj_t* row = lv_obj_create(detail_card);
+                lv_obj_remove_style_all(row);
+                lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_width(row, LV_PCT(100));
+                lv_obj_set_height(row, LV_SIZE_CONTENT);
+                lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                                      LV_FLEX_ALIGN_CENTER);
+                lv_obj_set_style_pad_column(row, 12, 0);
+
+                lv_obj_t* k = lv_label_create(row);
+                lv_label_set_text(k, key);
+                lv_obj_set_style_text_color(k, ThemeTextColor(), 0);
+                lv_obj_set_style_text_opa(k, LV_OPA_70, 0);
+
+                lv_obj_t* v = lv_label_create(row);
+                lv_label_set_text(v, val.c_str());
+                lv_obj_set_style_text_color(v, ThemeTextColor(), 0);
+            };
+
+            add_info_row("Wi-Fi MAC", mac_str);
+            add_info_row("当前 IP", ip_str);
+
+            lv_obj_scroll_to_view(detail_card, LV_ANIM_OFF);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2399,6 +2494,10 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowDisplaySettings();
             break;
         }
+        case Action::DeviceInfoToggle:
+            device_info_expanded_ = !device_info_expanded_;
+            ShowDisplaySettings();
+            break;
         case Action::FacePick:
             pending_face_mode_ = index;
             ShowFacePage();
